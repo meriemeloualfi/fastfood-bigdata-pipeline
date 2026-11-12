@@ -1,0 +1,9 @@
+cat > .gitignore << 'EOF'
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+data/orders_history.jsonl
+*.parquet
+checkpoints/
+.env
+EOF
