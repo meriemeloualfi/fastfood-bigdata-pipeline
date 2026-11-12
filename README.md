@@ -1,4 +1,3 @@
-cat > README.md << 'EOF'
 # FastFood.ma : Pipeline temps réel Spark + Kafka
 
 Projet Écosystème Big Data 2, EMSI 5IADATA1, 2026-2027
@@ -21,4 +20,3 @@ docker compose up -d
 - [ ] Partie 4 : Structured Streaming
 - [ ] Partie 5 : Pipeline production
 - [ ] Partie 6 : GraphX / GraphFrames
-EOF
