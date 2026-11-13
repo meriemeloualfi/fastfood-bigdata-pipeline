@@ -26,7 +26,7 @@ docker compose up -d
 ## Avancement
 - [x] Partie 1 : Cluster
 - [x] Partie 2 : RDD
-- [ ] Partie 3 : DataFrames
+- [x] Partie 3 : DataFrames
 - [ ] Partie 4 : Structured Streaming
 - [ ] Partie 5 : Pipeline production
 - [ ] Partie 6 : GraphX / GraphFrames
@@ -80,7 +80,7 @@ Temps d'exécution RDD (référence pour la Partie 3) : CA 1,23 s, panier moyen 
 - **Transformations (lazy)** : `map`, `filter`, `reduceByKey`, `mapValues`. **Actions** : `count`, `collect`, `takeOrdered`, `first`.
 - **DAG : 2 stages**, séparés par le shuffle provoqué par `reduceByKey`. Seuls 432 B sont échangés entre les stages, grâce à la combinaison locale (map-side combine) avant le shuffle.
 - **Lineage** : `HadoopRDD` (textFile) → `MapPartitionsRDD` → `PairwiseRDD` (reduceByKey) → `ShuffledRDD` → `PythonRDD`. Il permet la tolérance aux pannes : une partition perdue est recalculée à partir de la source en rejouant les transformations.
-- Les doublons (2 %) ne sont pas encore supprimés : ils le seront en Partie 5 avec `dropDuplicates`.
+- Les doublons (2 %) ne sont pas traités en Partie 2 : ils sont supprimés dans la couche Silver (Partie 3), puis en streaming avec `dropDuplicates` et watermark (Partie 5).
 
 **Preuves** (dossier `screenshots/`) :
 - `05_minio_bronze_history.png` : fichier dans `lake/bronze/history/`
@@ -93,3 +93,48 @@ Temps d'exécution RDD (référence pour la Partie 3) : CA 1,23 s, panier moyen 
 - Accès à MinIO depuis Spark : `hadoop-aws:3.3.4` et `aws-java-sdk-bundle:1.12.262` (téléchargés au premier lancement), `fs.s3a.endpoint = http://minio:9000`, `path.style.access = true`.
 - `restaurants.json` est au format JSON Lines (un objet par ligne), lu directement par `spark.read.json`.
 - `orders_history.jsonl` n'est pas versionné dans Git (voir `.gitignore`) : le régénérer avec `producer.py`.
+
+## Partie 3 : Spark SQL et DataFrames
+
+**Ce qui a été fait** (notebook `notebooks/partie3_dataframes.ipynb`) :
+1. Lecture de `orders_history.jsonl` (depuis MinIO) et de `restaurants.json` avec un **schéma explicite** (`StructType`), sans inférence : 149 479 commandes et 200 restaurants.
+2. CA par ville en **API DataFrame** puis en **SQL** (`createOrReplaceTempView` + `spark.sql`) : résultats identiques à ceux des RDD.
+3. **Jointure** commandes et restaurants, CA par catégorie et par ville.
+4. **UDF** `distance_band` (court < 2 km, moyen 2 à 5 km, long > 5 km) comparée à la version native `when/otherwise`.
+5. Écriture de la couche **Silver** en **Parquet partitionné par `city`** : `lake/silver/orders_history/`. Nettoyage appliqué : suppression des lignes sans champ clé, `dropDuplicates(["order_id", "status"])`, ajout de `category` et de `distance_band`.
+6. `explain(True)` sur la jointure et lecture du DAG dans Spark UI.
+
+**Temps mesurés :**
+
+| Mesure | Temps |
+|---|---|
+| RDD, CA par ville (Partie 2) | 1,23 s |
+| DataFrame, CA par ville (1ʳᵉ exécution) | 2,50 s |
+| SQL, CA par ville | 1,20 s |
+| Jointure + CA par catégorie | 1,83 s |
+| UDF Python, passe 1 / passe 2 | 2,06 s / 0,84 s |
+| `when/otherwise`, passe 1 / passe 2 | 0,70 s / 0,71 s |
+
+La 1ʳᵉ exécution du DataFrame inclut le démarrage des Executors et la compilation par Catalyst, ce qui explique l'écart avec les RDD. Les mesures comparables sont celles de la 2ᵉ passe.
+
+**Analyse :**
+- **UDF contre natif** : l'UDF Python sérialise chaque ligne entre la JVM et un processus Python et reste opaque pour Catalyst. `when/otherwise` s'exécute dans la JVM, est optimisé par Catalyst et compilé par Tungsten (3 fois plus rapide à la 1ʳᵉ passe). L'écart de la 2ᵉ passe est faible sur 150 000 lignes, mais il grandit avec le volume.
+- **Plan de la jointure (`explain(True)`)** :
+  - *Plan logique* : `Aggregate` ← `Filter(status = DELIVERED)` ← `Join LeftOuter` ← 2 lectures JSON.
+  - *Plan optimisé (Catalyst)* : le filtre est descendu avant la jointure (predicate pushdown) et seules les colonnes utiles sont conservées (column pruning).
+  - *Plan physique* : `BroadcastHashJoin` (le référentiel de 200 lignes est diffusé à tous les Executors, la grosse table n'est pas redistribuée), puis `HashAggregate` partiel, `Exchange hashpartitioning(city, category)` et `HashAggregate` final.
+- **RDD, DataFrame, Dataset** :
+  - *RDD* : API bas niveau, pas de schéma, pas d'optimiseur, lambdas Python opaques.
+  - *DataFrame* : données structurées avec schéma, optimisées par Catalyst (plans) et Tungsten (mémoire et génération de code).
+  - *Dataset* : DataFrame typé à la compilation, disponible uniquement en Scala et Java (donc pas en PySpark).
+- Le DAG de la capture 14 montre un stage grisé (*skipped*) : Spark a réutilisé les fichiers de shuffle d'un job précédent de la même requête.
+
+**Preuves** (dossier `screenshots/`) :
+- `09_df_schema_chargement.png` : schéma explicite et chargement
+- `10_df_ca_ville.png` : CA par ville en DataFrame
+- `11_df_sql_ca.png` : CA par ville en SQL
+- `11b_df_jointure_categorie.png` : jointure, CA par catégorie et par ville
+- `12_df_udf_vs_native.png` : UDF contre `when/otherwise`
+- `13_explain_true.png` : `explain(True)` (BroadcastHashJoin)
+- `14_spark_ui_dag_df.png` : DAG et stages dans Spark UI
+- `15_minio_silver_parquet.png` : Parquet partitionné par `city` dans `lake/silver/orders_history/`
