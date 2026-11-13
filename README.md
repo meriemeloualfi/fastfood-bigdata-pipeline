@@ -84,7 +84,7 @@ Temps d'exécution RDD (référence pour la Partie 3) : CA 1,23 s, panier moyen 
 
 **Preuves** (dossier `screenshots/`) :
 - `05_minio_bronze_history.png` : fichier dans `lake/bronze/history/`
-- `05b_rdd_chargement.png` : chargement du RDD (149 479 événements)
+- `06_rdd_chargement.png` : chargement du RDD (149 479 événements)
 - `06_rdd_resultats.png` : CA, panier moyen, top 5 et lineage
 - `07_spark_ui_jobs.png` : jobs terminés dans Spark UI
 - `08_dag_rdd.png` : DAG du calcul du CA (2 stages)
