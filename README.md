@@ -138,3 +138,4 @@ La 1ʳᵉ exécution du DataFrame inclut le démarrage des Executors et la compi
 - `13_explain_true.png` : `explain(True)` (BroadcastHashJoin)
 - `14_spark_ui_dag_df.png` : DAG et stages dans Spark UI
 - `15_minio_silver_parquet.png` : Parquet partitionné par `city` dans `lake/silver/orders_history/`
+- `16_mc_ls_bronze_silver.png` : `mc ls --recursive local/lake/` (couches Bronze et Silver)
