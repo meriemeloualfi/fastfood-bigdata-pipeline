@@ -181,8 +181,8 @@ Le watermark vaut environ `max(event_time) − 10 min`. Il passe de 13:28:19 à 
 - Le watermark d'un batch est calculé à partir du maximum du batch précédent, d'où un écart de quelques secondes avec `max − 10 min`.
 
 **Preuves** (dossier `screenshots/`) :
-- `17_...png` : sink console avec plusieurs micro-batches successifs
-- `18_...png` : fichiers JSON dans `lake/bronze/orders_raw/`
+- `17_streaming_console.png` : sink console avec plusieurs micro-batches successifs
+- `18_minio_bronze_orders_raw.png` : fichiers JSON dans `lake/bronze/orders_raw/`
 - `19_streaming_counts_complete.png` : comptage par ville et statut (`complete`), Batch 17 puis Batch 18
 - `20_streaming_watermark.png` : watermark, max `event_time` et lignes ignorées
 - `20b_streaming_watermark_update.png` : fenêtres mises à jour en mode `update`
