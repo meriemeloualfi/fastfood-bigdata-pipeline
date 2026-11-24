@@ -27,7 +27,7 @@ docker compose up -d
 - [x] Partie 1 : Cluster
 - [x] Partie 2 : RDD
 - [x] Partie 3 : DataFrames
-- [ ] Partie 4 : Structured Streaming
+- [x] Partie 4 : Structured Streaming
 - [ ] Partie 5 : Pipeline production
 - [ ] Partie 6 : GraphX / GraphFrames
 
@@ -139,3 +139,58 @@ La 1ʳᵉ exécution du DataFrame inclut le démarrage des Executors et la compi
 - `14_spark_ui_dag_df.png` : DAG et stages dans Spark UI
 - `15_minio_silver_parquet.png` : Parquet partitionné par `city` dans `lake/silver/orders_history/`
 - `16_mc_ls_bronze_silver.png` : `mc ls --recursive local/lake/` (couches Bronze et Silver)
+
+## Partie 4 : Structured Streaming depuis Kafka
+
+**Ce qui a été fait** (notebook `notebooks/partie4_streaming.ipynb`) :
+1. Lancement du producteur en mode Kafka : `python producer.py --mode kafka --rate 20` (puis `--rate 10` pour obtenir des sorties console lisibles lors des captures).
+2. Lecture du topic `orders` avec `spark.readStream.format("kafka")` (`startingOffsets = latest`).
+3. Conversion de la colonne `value` en colonnes typées avec `from_json` et le schéma explicite de la Partie 3.
+4. Flux brut affiché dans un **sink console** en `outputMode("append")`.
+5. Écriture en parallèle du flux brut (JSON) dans `lake/bronze/orders_raw/`, avec un **checkpoint dédié**.
+6. Comptage des commandes **par ville et par statut** en console, en `outputMode("complete")` (trigger de 10 secondes).
+7. Ajout d'un **watermark de 10 minutes** sur `event_time` avec une agrégation par fenêtre de 10 minutes et par ville (`outputMode("update")`).
+
+**Résultats :**
+- **Comptage par ville et statut** : chaque micro-batch affiche les 16 lignes (4 villes × 4 statuts). Les compteurs ne font que croître d'un batch à l'autre, par exemple Casablanca `CREATED` passe de 303 (Batch 17) à 321 (Batch 18).
+- **Watermark** (`lastProgress` de la requête) :
+
+| Moment | max `event_time` vu | Watermark | Lignes ignorées |
+|---|---|---|---|
+| Premier relevé | 13:38:30 | 13:28:19 | 0 |
+| Second relevé | 13:41:29 | 13:31:19 | **2** |
+
+Le watermark vaut environ `max(event_time) − 10 min`. Il passe de 13:28:19 à 13:31:19, dépasse alors la fin de la fenêtre 13:20-13:30, et les événements en retard de cette fenêtre sont rejetés : 2 lignes sont comptées dans `numRowsDroppedByWatermark`.
+
+**Exemples d'événements en retard** (tirés des logs, `foreachBatch` affichant les événements dont `event_time` est inférieur à `max − 10 min`) :
+
+| order_id | Ville | event_time | max event_time | Seuil (max − 10 min) | Retard |
+|---|---|---|---|---|---|
+| ORD-0001840 | Rabat | 13:29:27 | 13:44:19 | 13:34:19 | environ 15 min |
+| ORD-0004393 | Marrakech | 13:32:22 | 13:44:19 | 13:34:19 | environ 12 min |
+| ORD-0004129 | Marrakech | 13:34:04 | 13:44:29 | 13:34:29 | environ 10 min 25 s |
+
+**Analyse :**
+- **Modèle source → transformation → sink (table infinie)** : le flux Kafka est vu comme une table à laquelle on ajoute continuellement des lignes. Spark exécute la requête de façon incrémentale sur les nouvelles lignes de chaque micro-batch et envoie le résultat au sink.
+- **Micro-batch et traitement continu** : avec `trigger(processingTime="10 seconds")`, Spark traite des petits lots (latence de l'ordre de la seconde, garantie exactly-once, toutes les opérations disponibles). Avec `trigger(continuous="1 second")`, chaque ligne est traitée dès son arrivée (latence d'environ 1 ms), mais avec une garantie at-least-once et un nombre limité d'opérations (pas d'agrégation). Nous avons utilisé le micro-batch.
+- **Modes de sortie** :
+  - `append` : seules les nouvelles lignes finales sont émises (flux brut, Bronze).
+  - `update` : seules les lignes modifiées depuis le dernier batch sont émises (agrégation avec watermark).
+  - `complete` : toute la table de résultats est réécrite à chaque batch (comptage par ville et statut).
+- **Événement arrivant avec 15 minutes de retard** : le watermark vaut `max(event_time) − 10 min`. Un événement n'est ignoré que si sa fenêtre est déjà fermée, c'est-à-dire si la fin de la fenêtre est inférieure ou égale au watermark. `ORD-0001840` (Rabat, 13:29:27) appartient à la fenêtre 13:20-13:30, fermée dès que le watermark dépasse 13:30 : l'événement est donc ignoré par l'agrégation. Tant que le watermark est resté à 13:28:19, cette fenêtre était encore ouverte et acceptait des événements en retard (petits compteurs visibles dans la capture 20b).
+- Le watermark d'un batch est calculé à partir du maximum du batch précédent, d'où un écart de quelques secondes avec `max − 10 min`.
+
+**Preuves** (dossier `screenshots/`) :
+- `17_...png` : sink console avec plusieurs micro-batches successifs
+- `18_...png` : fichiers JSON dans `lake/bronze/orders_raw/`
+- `19_streaming_counts_complete.png` : comptage par ville et statut (`complete`), Batch 17 puis Batch 18
+- `20_streaming_watermark.png` : watermark, max `event_time` et lignes ignorées
+- `20b_streaming_watermark_update.png` : fenêtres mises à jour en mode `update`
+- `21_streaming_evenement_retard.png` : événements en retard (plus de 10 min)
+
+**Notes techniques :**
+- Package Kafka : `org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3`, téléchargé au premier lancement avec `hadoop-aws` et `aws-java-sdk-bundle`.
+- Chaque requête de streaming doit avoir un `queryName` unique : relancer une cellule sans avoir arrêté la précédente provoque une `IllegalArgumentException`. Arrêt de toutes les requêtes : `for q in spark.streams.active: q.stop()`.
+- Les `WARN TaskKilled ... Stage cancelled` apparaissent à l'arrêt d'une requête et sont normaux. Le `WARN` sur le checkpoint temporaire concerne les requêtes console, qui n'ont pas de checkpoint défini.
+- Le producteur tourne dans le conteneur Jupyter : `docker exec -d jupyter bash -c "cd /home/jovyan && python producer.py --mode kafka --rate 10 > /tmp/producer.log 2>&1"` (arrêt : `docker exec jupyter pkill -f producer.py`).
+- Pour afficher un seul micro-batch dans le terminal : `docker logs --since 12s jupyter`.
