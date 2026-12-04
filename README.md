@@ -28,7 +28,7 @@ docker compose up -d
 - [x] Partie 2 : RDD
 - [x] Partie 3 : DataFrames
 - [x] Partie 4 : Structured Streaming
-- [ ] Partie 5 : Pipeline production
+- [x] Partie 5 : Pipeline production
 - [ ] Partie 6 : GraphX / GraphFrames
 
 ## Partie 1 : Mise en place du cluster
@@ -194,3 +194,75 @@ Le watermark vaut environ `max(event_time) − 10 min`. Il passe de 13:28:19 à 
 - Les `WARN TaskKilled ... Stage cancelled` apparaissent à l'arrêt d'une requête et sont normaux. Le `WARN` sur le checkpoint temporaire concerne les requêtes console, qui n'ont pas de checkpoint défini.
 - Le producteur tourne dans le conteneur Jupyter : `docker exec -d jupyter bash -c "cd /home/jovyan && python producer.py --mode kafka --rate 10 > /tmp/producer.log 2>&1"` (arrêt : `docker exec jupyter pkill -f producer.py`).
 - Pour afficher un seul micro-batch dans le terminal : `docker logs --since 12s jupyter`.
+
+## Partie 5 : Pipeline de production Spark–Kafka
+
+**Ce qui a été fait** (notebook `notebooks/partie5_pipeline.ipynb`) :
+1. **Nettoyage et dédoublonnage** : watermark de 10 minutes sur `event_time` et `dropDuplicatesWithinWatermark(["order_id", "status"])` (variante de `dropDuplicates` disponible depuis Spark 3.5, qui purge l'état après le watermark).
+2. **Enrichissement** : jointure stream-static avec le référentiel `restaurants.json` (`broadcast`, ajout de `category`), colonne `distance_band` (court < 2 km, moyen 2 à 5 km, long > 5 km) et colonne `date`.
+3. **Sink Silver** : Parquet partitionné par `city` et `date` dans `lake/silver/orders_clean/`, trigger de 60 secondes, checkpoint dédié.
+4. **Fenêtrage** par ville :
+   - fenêtre **tumbling** de 10 minutes : nombre de commandes (`CREATED`) et chiffre d'affaires (`DELIVERED`) ;
+   - fenêtre **sliding** de 10 minutes glissant toutes les 5 minutes : taux d'annulation (`CANCELLED` / `CREATED`) ;
+   - fenêtre **session** (`session_window`, inactivité de 5 minutes) par `courier_id` : durée de la session de travail d'un livreur.
+5. **Sink Gold** : KPI de la fenêtre tumbling en **Delta Lake** dans `lake/gold/kpi_city_10min/`, relus en batch, puis `DESCRIBE HISTORY`.
+6. **Offsets et consumer groups** : arrêt de Silver, le producteur continue d'émettre, redémarrage avec le même checkpoint, comptage avant et après, comparaison avec `kafka-consumer-groups.sh --describe`.
+7. **Bronze** régénéré pour la capture finale (`lake/bronze/orders_raw/`, même code qu'en Partie 4).
+
+**Résultats :**
+
+*Fenêtre glissante (taux d'annulation)*, extrait : fenêtre 16:55 à 17:05, Casablanca 2 annulées pour 14 créées (0,143), Tanger 1 pour 7 (0,143), Rabat 0 pour 11. Une commande appartient à **deux fenêtres** qui se chevauchent. Le taux vaut `NULL` quand aucune commande n'est créée dans la fenêtre (division par 0).
+
+*Fenêtre session*, extrait : le livreur `L-CAS-03` a une session de 16:55:38 à 17:08:18 (12,7 min, 8 événements). Beaucoup de livreurs affichent 6,0 min : la session ne se ferme qu'après 5 minutes d'inactivité, donc `fin_session` inclut ce silence et la durée de travail réelle vaut environ `durée − 5 min`.
+
+*Reprise sur offsets (Silver)* :
+
+| Mesure | Avant l'arrêt | Après la reprise |
+|---|---|---|
+| Lignes dans Silver | 9 365 | **17 866** (+8 501) |
+| Doublons | 0 | **0** |
+| Dernier batch du checkpoint | 32 | **40** |
+| Offsets Kafka (partitions 0, 1, 2) | 38 719, 38 654, 39 867 | **41 700, 41 754, 43 081** |
+
+Les offsets ont avancé sans retour à zéro : Spark a repris exactement où il s'était arrêté, sans perte (le nombre de lignes augmente) ni doublon. Environ 9 300 messages ont été lus pour 8 501 lignes ajoutées : l'écart vient du dédoublonnage (2 % de doublons émis par le producteur) et des événements écartés par le watermark.
+
+*Consumer group Kafka* (`demo-group`, consommateur de démonstration qui a lu 50 messages) :
+
+| Partition | CURRENT-OFFSET | LOG-END-OFFSET | LAG |
+|---|---|---|---|
+| 0 | 50 | 42 007 | 41 957 |
+| 1 | 0 | 42 026 | 42 026 |
+| 2 | 0 | 43 411 | 43 411 |
+
+*Table Delta Gold* : 40 lignes au moment de la capture, une par fenêtre de 10 minutes et par ville (`window_start`, `window_end`, `city`, `nb_commandes`, `ca_mad`). La première fenêtre (16:20 à 16:30) est incomplète, car le pipeline a démarré vers 16:36. `DESCRIBE HISTORY` montre une version `STREAMING UPDATE` par micro-batch.
+
+**Analyse :**
+- **Exactly-once**, grâce à trois éléments combinés :
+  1. *Source rejouable* : Kafka conserve les messages et chaque message a un offset, Spark peut relire exactement la même plage.
+  2. *Checkpoint* : avant chaque micro-batch, Spark écrit la plage d'offsets dans `checkpoints/.../offsets` et la fin du batch dans `commits`. Après un arrêt, il reprend au dernier batch non validé.
+  3. *Sink idempotent ou transactionnel* : le sink Parquet utilise le journal `_spark_metadata` et Delta Lake le journal transactionnel `_delta_log`. Un batch rejoué n'est pas compté deux fois.
+- **Pourquoi le sink console ne l'offre pas** : il n'écrit rien de durable, ne mémorise pas les batchs validés, et un batch rejoué serait simplement affiché une seconde fois.
+- **Doublons et rejeux sont deux problèmes distincts** : `dropDuplicates` supprime les doublons applicatifs (2 % du producteur), alors que l'exactly-once évite de compter deux fois un batch rejoué.
+- **Offsets Spark contre consumer group Kafka** : Spark ne valide pas ses offsets dans Kafka, il les garde dans son checkpoint, qui est la source de vérité pour la reprise. Le groupe `demo-group` est un consommateur classique : Kafka enregistre sa position (`CURRENT-OFFSET`) et le retard (`LAG`).
+- **Historique Delta** : le saut entre la version 53 (17:30) et la version 54 (22:11) correspond à la coupure de Docker. Gold a repris au bon endroit, et les versions 55 et 56 ont écrit les fenêtres arrivées à échéance après la reprise (4 et 16 lignes).
+- **Remarque sur la reprise** : l'arrêt de Silver a duré plusieurs heures (coupure de Docker après un disque plein) au lieu des 2 minutes prévues. Le principe est le même et la preuve reste valable. Après le redémarrage, le producteur repart de `ORD-0000001` : le comptage « après » utilise donc la clé `(order_id, status, event_time)` pour distinguer un vrai doublon de rejeu de deux commandes différentes portant le même identifiant.
+
+**Preuves** (dossier `screenshots/`) :
+- `22_silver_orders_clean_minio.png` : Parquet partitionné par `city` et `date` dans `lake/silver/orders_clean/`
+- `23_sliding_window.png` : fenêtre glissante, taux d'annulation par ville
+- `24_session_window.png` : sessions des livreurs
+- `25a_comptage_avant.png` et `25_checkpoint_offsets_avant.png` : comptage et offsets du checkpoint avant l'arrêt
+- `26_comptage_apres.png` et `26_checkpoint_offsets_apres.png` : comptage et offsets après la reprise
+- `27_consumer_groups.png` : `kafka-consumer-groups.sh --describe`
+- `28_gold_delta.png` : table Delta Gold relue en batch
+- `29_describe_history.png` : `DESCRIBE HISTORY` sur la table Gold
+- `30_mc_ls_trois_couches.png` : couches Bronze, Silver et Gold dans MinIO
+
+**Notes techniques :**
+- Package Delta : `io.delta:delta-spark_2.12:3.2.0`, avec les extensions `DeltaSparkSessionExtension` et `DeltaCatalog`.
+- Les résultats des fenêtres glissante et session sont lus avec un sink `memory` et `spark.sql(...)`, car l'affichage du sink console n'apparaissait pas dans `docker logs`. Le résultat est le même et la capture est plus lisible.
+- Gold écrit en `append` : une fenêtre n'est émise qu'une fois fermée par le watermark, donc les premières lignes n'apparaissent qu'environ 15 à 20 minutes après le démarrage.
+- Spark ne valide pas ses offsets dans Kafka : le groupe de démonstration `demo-group` sert uniquement à illustrer `kafka-consumer-groups.sh`.
+- Disque C: plein pendant la séance : Docker passe en lecture seule et le moteur se bloque. Remède : libérer au moins 10 Go, `wsl --shutdown`, puis relancer Docker Desktop. Ne jamais lancer `docker compose down -v` ni `docker system prune --volumes`, qui effacent les données MinIO.
+- `mc` renvoyait `Access Denied` : `mc alias set local http://localhost:9000 minioadmin minioadmin` règle le problème.
+- Avant de relancer le pipeline depuis zéro, supprimer par paires le dossier de données et son checkpoint (`silver/orders_clean` et `checkpoints/silver_orders_clean`, `gold` et `checkpoints/gold_kpi_city_10min`), sans toucher à `bronze/history` ni à `silver/orders_history`.
