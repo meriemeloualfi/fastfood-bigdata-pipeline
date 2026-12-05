@@ -29,7 +29,7 @@ docker compose up -d
 - [x] Partie 3 : DataFrames
 - [x] Partie 4 : Structured Streaming
 - [x] Partie 5 : Pipeline production
-- [ ] Partie 6 : GraphX / GraphFrames
+- [x] Partie 6 : GraphX / GraphFrames
 
 ## Partie 1 : Mise en place du cluster
 
@@ -266,3 +266,93 @@ Les offsets ont avancé sans retour à zéro : Spark a repris exactement où il 
 - Disque C: plein pendant la séance : Docker passe en lecture seule et le moteur se bloque. Remède : libérer au moins 10 Go, `wsl --shutdown`, puis relancer Docker Desktop. Ne jamais lancer `docker compose down -v` ni `docker system prune --volumes`, qui effacent les données MinIO.
 - `mc` renvoyait `Access Denied` : `mc alias set local http://localhost:9000 minioadmin minioadmin` règle le problème.
 - Avant de relancer le pipeline depuis zéro, supprimer par paires le dossier de données et son checkpoint (`silver/orders_clean` et `checkpoints/silver_orders_clean`, `gold` et `checkpoints/gold_kpi_city_10min`), sans toucher à `bronze/history` ni à `silver/orders_history`.
+
+## Partie 6 : Analyse de graphes avec GraphFrames et GraphX
+
+**Versions et dépendances :**
+- Spark 3.5.3, Scala 2.12 (celui de Spark), Python 3.11 (image `quay.io/jupyter/pyspark-notebook:spark-3.5.3`).
+- **GraphFrames 0.8.4-spark3.5-s_2.12** (`graphframes:graphframes:0.8.4-spark3.5-s_2.12`, chargé par `spark.jars.packages` depuis le dépôt Spark Packages). La version doit correspondre à la version de Spark et de Scala. Le module Python est embarqué dans le jar.
+- **GraphX** : inclus dans Spark (`spark-graphx_2.12`), aucune dépendance à ajouter. `hadoop-aws:3.3.4` et `aws-java-sdk-bundle:1.12.262` pour lire MinIO.
+- `networkx` (installé par `%pip install` dans le notebook) pour la visualisation.
+
+**Fichiers :**
+- `notebooks/partie6_graphframes.ipynb` : construction du graphe, degrés, motifs, composantes connexes, PageRank, exports Parquet, visualisation (PySpark + GraphFrames).
+- `scala/graphx_fastfood.scala` : le même graphe en Scala avec GraphX (degrés, composantes connexes, PageRank).
+- `scala/run_graphx.sh` : lance le script dans le conteneur Jupyter avec `spark-shell` sur le cluster.
+- `notebooks/partie6_comparaison.ipynb` : comparaison GraphX / GraphFrames à partir des exports Parquet.
+
+**Lancement :** exécuter `partie6_graphframes.ipynb` (session Spark gardée ouverte), puis `bash scala/run_graphx.sh` (le notebook limite sa session à 2 cœurs, GraphX utilise les 2 autres), puis `partie6_comparaison.ipynb`.
+
+**Modèle du graphe** (construit à partir de `lake/silver/orders_history/` et de `restaurants.json`) :
+
+| Sommets (type, préfixe) | Nombre |
+|---|---|
+| `customer` (`C:`) | 8 968 |
+| `order` (`O:`) | 50 000 |
+| `restaurant` (`R:`) | 200 |
+| `courier` (`L:`) | 60 |
+| **Total** | **59 228** |
+
+| Arêtes | Nombre |
+|---|---|
+| `PLACED` (client → commande) | 50 000 |
+| `FROM_RESTAURANT` (commande → restaurant) | 50 000 |
+| `HANDLED_BY` (commande → livreur) | 50 000 |
+| **Total** | **150 000** |
+
+Le préfixe de type évite les collisions d'identifiants entre les quatre catégories. Les arêtes portent la ville, le statut final de la commande (statut du dernier événement) et l'horodatage de création. Contrôles avant construction : clés manquantes, doublons `(order_id, status)` et restaurants absents du référentiel ; après construction : **0 arête sans sommet**.
+
+**Résultats GraphFrames (PySpark) :**
+- **Degrés** : restaurants les plus sollicités `R-089` (Tanger, marocain, 289 commandes), `R-011` (Rabat, 281), `R-109` et `R-061` (Casablanca, 280). Livreurs : `L-CAS-06` (1 361 commandes), `L-CAS-02` (1 341) et `L-CAS-04` (1 337), tous à Casablanca. Clients : au plus 15 commandes (`C-05182`, `C-07438`).
+- **Motifs de livraison** : `find("(c)-[p]->(o); (o)-[f]->(r); (o)-[h]->(l)")` filtré sur `PLACED`, `FROM_RESTAURANT` et `HANDLED_BY` retrouve **50 000 chemins**, soit un par commande.
+
+| Ville | Commandes | Clients | Restaurants | Livreurs | Commandes par livreur |
+|---|---|---|---|---|---|
+| Casablanca | 19 826 | 8 033 | 79 | 15 | 1 321,7 |
+| Rabat | 12 866 | 6 833 | 52 | 15 | 857,7 |
+| Marrakech | 10 539 | 6 177 | 42 | 15 | 702,6 |
+| Tanger | 6 769 | 4 813 | 27 | 15 | 451,3 |
+
+- **Concentrations à vérifier** : par ville, un livreur dont le nombre de commandes s'écarte de plus de 2 écarts-types de la moyenne est signalé : `L-TAN-08` (498 contre 451,3 en moyenne, z = 2,07) et `L-CAS-06` (1 361 contre 1 321,7, z = 2,02). Le premier restaurant de chaque ville pèse de 1,41 % (Casablanca, `R-061`) à 4,27 % (Tanger, `R-089`) des commandes de la ville, et seuls 8 couples client-restaurant dépassent 3 commandes.
+- **Composantes connexes** : **1 seule composante de 59 228 sommets** (les clients commandent dans toutes les villes, ce qui relie tout le graphe).
+- **PageRank** (10 itérations, probabilité de réinitialisation 0,15) : `R-089`, `R-011`, `R-061`, `R-003`, `R-109` en tête.
+
+**Résultats GraphX (Scala)** : mêmes données Parquet, identifiants texte convertis en `VertexId` numériques (`Long`) par `zipWithIndex`, puis `Graph(verticesRDD, edgesRDD)`. Mêmes degrés, 1 composante connexe de 59 228 sommets et même top PageRank.
+
+**Comparaison GraphX / GraphFrames :**
+
+| Mesure | GraphFrames | GraphX |
+|---|---|---|
+| Sommets avec un degré différent (sous-ensemble de 10 000 commandes, 16 344 sommets) | 0 | 0 |
+| Sommets avec un degré différent (graphe complet, 59 228 sommets) | 0 | 0 |
+| Degrés, sous-ensemble | 0,66 s | 0,63 s |
+| PageRank, 10 itérations | 11,6 s | 2,34 s |
+| Composantes connexes, graphe complet | 19,89 s | 2,61 s |
+| Top 10 restaurants PageRank en commun | 10 / 10 | 10 / 10 |
+
+- **Programmation** : GraphFrames s'écrit en PySpark avec des DataFrames (colonnes `id`, `src`, `dst`, jointures, SQL, et `find()` pour les motifs, que GraphX n'a pas). GraphX s'écrit en Scala avec des RDD : les identifiants doivent être numériques (`Long`), les attributs sont dans des tuples, et les jointures se font à la main.
+- **Temps** : à ces volumes, GraphX est plus rapide pour PageRank et les composantes connexes. L'écart vient probablement des conversions DataFrame, GraphX et DataFrame de GraphFrames, qui s'appuie sur GraphX pour ces calculs. Les mesures sont issues d'une seule exécution, sans répétition, et incluent la mise en cache : ce sont des ordres de grandeur et non un benchmark.
+
+**Exports Parquet** (`lake/gold/graph_analysis/`, 17 dossiers) : `vertices`, `edges`, `degrees`, `top_restaurants`, `top_couriers`, `delivery_paths`, `city_summary`, `courier_concentration`, `components`, `pagerank_graphframes`, `graphframes_degrees_subset`, `graphframes_timings`, `graphx_degrees`, `graphx_components`, `graphx_pagerank`, `graphx_degrees_subset`, `graphx_timings`.
+
+**Limites d'interprétation :**
+- Une centralité élevée (degré, PageRank) reflète le volume de commandes, pas une fraude ni un retard. Les deux livreurs signalés (z proche de 2) sont attendus par simple hasard sur 60 livreurs : ce sont des signaux à vérifier, pas des anomalies prouvées.
+- L'écart entre villes vient surtout de l'offre : un livreur de Casablanca traite en moyenne près de 3 fois plus de commandes qu'un livreur de Tanger. C'est le signal utile pour réaffecter des livreurs.
+- Les données sont simulées : identifiants clients et livreurs tirés au hasard, ce qui explique le graphe très homogène et la composante connexe unique.
+- Le PageRank est calculé sur un graphe orienté dont les restaurants et les livreurs sont des puits (sans arête sortante) : il reflète surtout le degré entrant.
+
+**Preuves** (dossier `screenshots/`) :
+- `31_graphe_modele.png` : sommets et arêtes par type
+- `32_graphframes_degres.png` : top restaurants, livreurs et clients
+- `33a_graphframes_chemins.png` et `33b_graphframes_par_ville.png` : motifs de livraison, tableau par ville, livreurs à vérifier
+- `34_graphframes_cc_pagerank.png` : composantes connexes et PageRank (GraphFrames)
+- `35_graphx_centralite.png` : degrés, composantes connexes et PageRank (GraphX, terminal)
+- `36_comparaison_degres.png` et `36b_comparaison_temps.png` : comparaison des degrés (0 différence) et des temps
+- `37_graphe_par_ville.png` : visualisation d'un restaurant et de 12 commandes pour chaque ville
+- `38_mc_ls_graph_analysis.png` : exports Parquet dans MinIO
+
+**Notes techniques :**
+- **Composantes connexes de GraphFrames** : l'algorithme par défaut a fait dépasser la mémoire du Driver (1 Go, `OutOfMemoryError: Java heap space`). Nous utilisons `connectedComponents(algorithm="graphx")`, donc cette étape s'appuie sur GraphX côté GraphFrames.
+- **Numérotation GraphX** : `zipWithIndex` doit donner le même index aux sommets et aux arêtes. Une première version, sans tri ni cache, a produit des index décalés sur le cluster (tous les restaurants à 1 commande). Elle est corrigée par un tri sur `id` et un `cache()`, et le script vérifie que la somme des degrés entrants des restaurants et des livreurs vaut le nombre de commandes (50 000).
+- **Ressources** : le notebook limite sa session à 2 cœurs (`spark.cores.max = 2`) pour laisser 2 cœurs à `spark-shell`. Après un redémarrage de Docker, vérifier que les 2 Workers sont `ALIVE` avant de lancer une session.
+- **Disque** : le disque virtuel de Docker atteignait 40 Go. Libérer au moins 5 Go sur C: avant les calculs et arrêter Docker ensuite (`docker compose stop`).
